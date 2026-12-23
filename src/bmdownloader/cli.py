@@ -18,18 +18,24 @@ from bleak.backends.scanner import AdvertisementData
 
 from .protocol import (
     BLUE_MAESTRO_MANUFACTURER_ID,
-    V27_ADVERTISEMENT_LENGTH,
+    DEVICE_MODELS,
     V27_VERSION,
-    V27Advertisement,
-    V27Download,
-    V27DownloadParser,
+    Advertisement,
+    DeviceModel,
+    Download,
+    find_device_model,
 )
 
-# BlueMaestro's downloader defines these Nordic UART characteristics and the read-only *logall command:
+# BlueMaestro's downloader defines these Nordic UART characteristics:
 # https://github.com/BlueMaestro/IOS-Tempo-Utility-App-SDK/blob/f9fa41302b7974fb6d7f533a66bf9407f67387aa/TempoDisc/TempoDisc/Utilities/UARTAllDataDownloader/TDUARTAllDataDownloader.m#L14-L26
 NUS_RX_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
 NUS_TX_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
-DOWNLOAD_COMMAND = b"*logall"
+# Exceed Bleak's 10-second default, because connecting to a v42 device was observed to take longer.
+CONNECT_TIMEOUT_SECONDS = 60
+
+
+class DeviceNotFoundError(Exception):
+    pass
 
 
 @dataclass(frozen=True)
@@ -41,36 +47,55 @@ class Notification:
 @dataclass(frozen=True)
 class LocatedDevice:
     device: BLEDevice
-    advertisement: V27Advertisement
+    model: DeviceModel
+    advertisement: Advertisement
     detected_at_utc: datetime
 
 
-def _matches_selector(*, selector: str, device: BLEDevice, data: AdvertisementData) -> bool:
+def _matches_selector(*, selector: str, candidates: Sequence[str | None]) -> bool:
     normalized_selector = selector.replace(":", "").upper()
-    candidates = (device.address, device.name, data.local_name)
     return any(
         candidate is not None and candidate.replace(":", "").upper() == normalized_selector for candidate in candidates
     )
 
 
-async def locate_v27(*, selector: str, scan_timeout: float) -> LocatedDevice:
+def _not_found_message(*, selector: str, scan_timeout: float, seen_devices: Sequence[str]) -> str:
+    seen = "\n".join(f"  {device}" for device in seen_devices) or "  none"
+    return (
+        f"{selector} was not found within {scan_timeout:g} seconds.\n"
+        f"BlueMaestro devices seen:\n{seen}\n"
+        "Move the device closer, close other apps that are connected to it, or raise --scan-timeout."
+    )
+
+
+async def locate_device(*, selector: str, scan_timeout: float) -> LocatedDevice:
     loop = asyncio.get_running_loop()
     found: asyncio.Future[LocatedDevice] = loop.create_future()
+    seen_devices: dict[str, str] = {}
 
     def on_detection(device: BLEDevice, data: AdvertisementData) -> None:
         if found.done() is True:
             return
-        if _matches_selector(selector=selector, device=device, data=data) is False:
-            return
         manufacturer_data = data.manufacturer_data.get(BLUE_MAESTRO_MANUFACTURER_ID)
-        if manufacturer_data is None or len(manufacturer_data) != V27_ADVERTISEMENT_LENGTH:
+        if manufacturer_data is None:
             return
-        if manufacturer_data[0] != V27_VERSION:
+        name = data.local_name or device.name or device.address
+        model = find_device_model(manufacturer_data)
+        if model is None:
+            seen_devices.setdefault(device.address, f"{name} (unsupported advertisement {manufacturer_data.hex()})")
             return
-        advertisement = V27Advertisement.from_manufacturer_data(manufacturer_data)
+        advertisement = model.parse_advertisement(manufacturer_data)
+        device_id = advertisement.device_id
+        seen_devices[device.address] = (
+            f"{name} (v{model.version}{'' if device_id is None else f', device ID {device_id}'})"
+        )
+        candidates = (device.address, device.name, data.local_name, device_id)
+        if _matches_selector(selector=selector, candidates=candidates) is False:
+            return
         found.set_result(
             LocatedDevice(
                 device=device,
+                model=model,
                 advertisement=advertisement,
                 detected_at_utc=datetime.now(tz=UTC),
             )
@@ -80,17 +105,22 @@ async def locate_v27(*, selector: str, scan_timeout: float) -> LocatedDevice:
     await scanner.start()
     try:
         return await asyncio.wait_for(found, timeout=scan_timeout)
+    except TimeoutError as error:
+        message = _not_found_message(
+            selector=selector, scan_timeout=scan_timeout, seen_devices=list(seen_devices.values())
+        )
+        raise DeviceNotFoundError(message) from error
     finally:
         await scanner.stop()
 
 
-async def download_v27(
+async def download_logs(
     *,
     located: LocatedDevice,
     notifications: list[Notification],
     download_timeout: float,
-) -> V27Download:
-    parser = V27DownloadParser()
+) -> Download:
+    parser = located.model.create_parser()
     complete = asyncio.Event()
     disconnected = asyncio.Event()
     failed = asyncio.Event()
@@ -116,9 +146,11 @@ async def download_v27(
         if parser.done is True:
             complete.set()
 
-    async with BleakClient(located.device, disconnected_callback=on_disconnect) as client:
+    async with BleakClient(
+        located.device, disconnected_callback=on_disconnect, timeout=CONNECT_TIMEOUT_SECONDS
+    ) as client:
         await client.start_notify(NUS_TX_UUID, on_notification)
-        await client.write_gatt_char(NUS_RX_UUID, DOWNLOAD_COMMAND, response=True)
+        await client.write_gatt_char(NUS_RX_UUID, located.model.download_command, response=True)
 
         complete_task = asyncio.create_task(complete.wait())
         disconnected_task = asyncio.create_task(disconnected.wait())
@@ -140,34 +172,31 @@ async def download_v27(
     return parser.result()
 
 
+def newest_record_time(
+    *, download: Download, notifications: Sequence[Notification], detected_at_utc: datetime
+) -> datetime:
+    if download.newest_record_age is None:
+        return detected_at_utc
+    # Subtract from the first notification, not the last: the device reports the age at the end of the download,
+    #   but v42 was observed to measure it at the start, and a full download lasts several seconds.
+    return notifications[0].received_at_utc - download.newest_record_age
+
+
 def write_csv(
     *,
     path: Path,
-    download: V27Download,
-    interval_seconds: int,
-    detected_at_utc: datetime,
+    download: Download,
+    interval_seconds: float,
+    newest_record_at_utc: datetime,
 ) -> None:
-    first_timestamp = detected_at_utc - timedelta(seconds=(download.record_count - 1) * interval_seconds)
+    first_timestamp = newest_record_at_utc - timedelta(seconds=(download.record_count - 1) * interval_seconds)
     with path.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["index", "timestamp_utc", "temperature_c", "humidity_percent", "pressure_hpa"])
-        for index, (temperature, humidity, pressure) in enumerate(
-            zip(
-                download.temperature_c,
-                download.humidity_percent,
-                download.pressure_hpa,
-                strict=True,
-            )
-        ):
+        writer.writerow(["index", "timestamp_utc", *download.columns])
+        for index, values in enumerate(zip(*download.columns.values(), strict=True)):
             timestamp = first_timestamp + timedelta(seconds=index * interval_seconds)
             writer.writerow(
-                [
-                    index,
-                    timestamp.isoformat(),
-                    f"{temperature:.1f}",
-                    f"{humidity:.1f}",
-                    f"{pressure:.1f}",
-                ]
+                [index, timestamp.isoformat(), *(f"{value:.{download.decimal_places}f}" for value in values)]
             )
 
 
@@ -204,8 +233,8 @@ def read_raw_capture(*, path: Path) -> tuple[dict[str, Any], list[Notification]]
     return metadata, notifications
 
 
-def parse_raw_capture(*, notifications: Sequence[Notification]) -> V27Download:
-    parser = V27DownloadParser()
+def parse_raw_capture(*, model: DeviceModel, notifications: Sequence[Notification]) -> Download:
+    parser = model.create_parser()
     for notification in notifications:
         parser.feed(notification.data)
     return parser.result()
@@ -218,18 +247,18 @@ async def run(
     download_timeout: float,
     notifications: list[Notification],
     located_sink: list[LocatedDevice],
-) -> tuple[LocatedDevice, V27Download]:
-    print(f"Scanning for {selector}...")
-    located = await locate_v27(selector=selector, scan_timeout=scan_timeout)
+) -> tuple[LocatedDevice, Download]:
+    print(f"Scanning for {selector} for up to {scan_timeout:g} seconds...")
+    located = await locate_device(selector=selector, scan_timeout=scan_timeout)
     located_sink.append(located)
     advertisement = located.advertisement
     print(
         f"Found {located.device.name or selector} at {located.device.address}: "
-        f"v27, battery {advertisement.battery_percent}%, "
-        f"interval {advertisement.interval_seconds}s, logs {advertisement.log_count}"
+        f"v{located.model.version}, battery {advertisement.battery_percent}%, "
+        f"interval {advertisement.interval_seconds:g}s, logs {advertisement.log_count}"
     )
     print("Connecting and requesting all stored logs (read-only)...")
-    download = await download_v27(
+    download = await download_logs(
         located=located,
         notifications=notifications,
         download_timeout=download_timeout,
@@ -238,12 +267,14 @@ async def run(
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Download stored data from a BlueMaestro Tempo Disc v27.")
+    parser = argparse.ArgumentParser(
+        description="Download stored data from a BlueMaestro v27, v41, v42, or v43 device."
+    )
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--device", help="BLE name or address")
+    source.add_argument("--device", help="BLE name, BLE address, or device ID (v41, v42, v43)")
     source.add_argument("--raw-input", type=Path, help="parse an existing .raw.jsonl capture")
     parser.add_argument("--output", type=Path, help="CSV destination")
-    parser.add_argument("--scan-timeout", type=float, default=20)
+    parser.add_argument("--scan-timeout", type=float, default=60)
     parser.add_argument("--download-timeout", type=float, default=900)
     parser.add_argument(
         "--interval-seconds",
@@ -259,18 +290,23 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.raw_input is not None:
         output_path = args.output or args.raw_input.with_suffix("").with_suffix(".csv")
         raw_metadata, raw_notifications = read_raw_capture(path=args.raw_input)
-        download = parse_raw_capture(notifications=raw_notifications)
+        # Default to v27, because captures made before v42 support do not record a version.
+        model = DEVICE_MODELS[raw_metadata.get("version", V27_VERSION)]
+        download = parse_raw_capture(model=model, notifications=raw_notifications)
         advertisement_data = raw_metadata.get("advertisement")
         interval_seconds = args.interval_seconds
         if interval_seconds is None and advertisement_data is not None:
             interval_seconds = advertisement_data["interval_seconds"]
         assert interval_seconds is not None, "pass --interval-seconds for this capture"
-        detected_at = raw_notifications[0].received_at_utc
         write_csv(
             path=output_path,
             download=download,
             interval_seconds=interval_seconds,
-            detected_at_utc=detected_at,
+            newest_record_at_utc=newest_record_time(
+                download=download,
+                notifications=raw_notifications,
+                detected_at_utc=raw_notifications[0].received_at_utc,
+            ),
         )
         print(f"Wrote {download.record_count} records to {output_path}")
         return
@@ -293,6 +329,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                 located_sink=located_sink,
             )
         )
+    except DeviceNotFoundError as error:
+        raise SystemExit(str(error)) from error
     finally:
         metadata: dict[str, Any] = {"device_selector": args.device}
         if len(located_sink) == 1:
@@ -300,6 +338,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             metadata.update(
                 {
                     "device_address": located_for_metadata.device.address,
+                    "version": located_for_metadata.model.version,
                     "advertisement": asdict(located_for_metadata.advertisement),
                     "detected_at_utc": located_for_metadata.detected_at_utc.isoformat(),
                 }
@@ -310,11 +349,15 @@ def main(argv: Sequence[str] | None = None) -> None:
         path=output_path,
         download=download,
         interval_seconds=located.advertisement.interval_seconds,
-        detected_at_utc=located.detected_at_utc,
+        newest_record_at_utc=newest_record_time(
+            download=download, notifications=notifications, detected_at_utc=located.detected_at_utc
+        ),
     )
     print(f"Wrote {download.record_count} records to {output_path}")
     print(f"Wrote the exact BLE notification capture to {raw_path}")
-    print("CSV timestamps are inferred from the scan time and the advertised logging interval.")
+    print(
+        "CSV timestamps are inferred by stepping backwards from the newest record by the advertised logging interval."
+    )
 
 
 if __name__ == "__main__":
