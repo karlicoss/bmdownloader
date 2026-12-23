@@ -177,8 +177,8 @@ def newest_record_time(
 ) -> datetime:
     if download.newest_record_age is None:
         return detected_at_utc
-    # Subtract from the first notification, not the last: v42 devices report the age at the end of the download
-    #   but were observed to measure it at the start, and a full download lasts several seconds.
+    # Subtract from the first notification, not the last: the device reports the age at the end of the download,
+    #   but v42 was observed to measure it at the start, and a full download lasts several seconds.
     return notifications[0].received_at_utc - download.newest_record_age
 
 
@@ -267,9 +267,11 @@ async def run(
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Download stored data from a BlueMaestro v27 or v42 device.")
+    parser = argparse.ArgumentParser(
+        description="Download stored data from a BlueMaestro v27, v41, v42, or v43 device."
+    )
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--device", help="BLE name, BLE address, or v42 device ID")
+    source.add_argument("--device", help="BLE name, BLE address, or device ID (v41, v42, v43)")
     source.add_argument("--raw-input", type=Path, help="parse an existing .raw.jsonl capture")
     parser.add_argument("--output", type=Path, help="CSV destination")
     parser.add_argument("--scan-timeout", type=float, default=60)

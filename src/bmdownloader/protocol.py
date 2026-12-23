@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import re
 import struct
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
+from functools import partial
 from typing import ClassVar
 
 # BlueMaestro's company identifier and v27 model identifier are defined here:
@@ -11,10 +13,6 @@ from typing import ClassVar
 BLUE_MAESTRO_MANUFACTURER_ID = 0x0133
 V27_VERSION = 27
 V27_ADVERTISEMENT_LENGTH = 14
-V42_VERSION = 42
-V42_ADVERTISEMENT_LENGTH = 19
-V42_TRAILER_SEPARATOR = b",,"
-V42_TERMINATOR = b".."
 # BlueMaestro documents this marker as an incomplete transmission to ignore: https://bluemaestro.com/developer
 INCOMPLETE_TRANSMISSION_MARKER = b"~~"
 # BlueMaestro's v27 downloader advances through temperature, humidity, then pressure:
@@ -66,28 +64,50 @@ class V27Advertisement:
 
 
 @dataclass(frozen=True)
-class V42Advertisement:
+class ModernSensor:
+    column: str
+    struct_format: str
+
+
+# BlueMaestro calls v41, v42, and v43 modern devices. Sections 3.4 to 3.6 and 6.2 document their sensors:
+# https://bluemaestro.com/developer
+# Every raw value is divided by 100. For pressure, this converts the documented Pa to hPa.
+_TEMPERATURE = ModernSensor(column="temperature_c", struct_format="h")
+_HUMIDITY = ModernSensor(column="humidity_percent", struct_format="h")
+_PRESSURE = ModernSensor(column="pressure_hpa", struct_format="i")
+MODERN_SENSORS = {
+    41: (_TEMPERATURE,),
+    42: (_TEMPERATURE, _HUMIDITY),
+    43: (_TEMPERATURE, _HUMIDITY, _PRESSURE),
+}
+
+
+def _modern_struct(*, prefix: str = "", sensors: tuple[ModernSensor, ...]) -> struct.Struct:
+    return struct.Struct("<" + prefix + "".join(sensor.struct_format for sensor in sensors))
+
+
+def _modern_advertisement_struct(version: int) -> struct.Struct:
+    # The payload after the company identifier is:
+    #   model:u8, battery:u8, interval:u32le/10, log_count:u32le,
+    #   device_id:u8[4] in reversed order (called MAC Address by BlueMaestro), flags:u8,
+    #   followed by one reading per sensor.
+    return _modern_struct(prefix="BBII4sB", sensors=MODERN_SENSORS[version])
+
+
+@dataclass(frozen=True)
+class ModernAdvertisement:
     battery_percent: int
     interval_seconds: float
     log_count: int
     device_id: str
     flags: int
-    temperature_c: float
-    humidity_percent: float
+    readings: Mapping[str, float]
 
     @classmethod
-    def from_manufacturer_data(cls, data: bytes) -> V42Advertisement:
-        # BlueMaestro documents the v42 fields, little-endian byte order, and hundredths scaling in sections 3.4 and 3.5:
-        # https://bluemaestro.com/developer
-        # The payload after the company identifier is:
-        #   model:u8, battery:u8, interval:u32le/10, log_count:u32le,
-        #   device_id:u8[4] in reversed order (called MAC Address by BlueMaestro), flags:u8,
-        #   temperature:i16le/100, humidity:i16le/100.
-        assert len(data) == V42_ADVERTISEMENT_LENGTH, data.hex()
-        version, battery, interval, log_count, reversed_device_id, flags, temperature, humidity = struct.unpack(
-            "<BBII4sBhh", data
-        )
-        assert version == V42_VERSION, version
+    def from_manufacturer_data(cls, data: bytes) -> ModernAdvertisement:
+        version, battery, interval, log_count, reversed_device_id, flags, *raw_readings = _modern_advertisement_struct(
+            data[0]
+        ).unpack(data)
         assert interval > 0, interval
         return cls(
             battery_percent=battery,
@@ -95,8 +115,10 @@ class V42Advertisement:
             log_count=log_count,
             device_id=reversed_device_id[::-1].hex().upper(),
             flags=flags,
-            temperature_c=temperature / 100,
-            humidity_percent=humidity / 100,
+            readings={
+                sensor.column: raw_reading / 100
+                for sensor, raw_reading in zip(MODERN_SENSORS[version], raw_readings, strict=True)
+            },
         )
 
 
@@ -153,22 +175,14 @@ class V27Download:
 
 
 @dataclass(frozen=True)
-class V42Download:
+class ModernDownload:
     """Records ordered from oldest to newest."""
 
     decimal_places: ClassVar[int] = 2
 
-    temperature_c: tuple[float, ...]
-    humidity_percent: tuple[float, ...]
+    record_count: int
+    columns: Mapping[str, tuple[float, ...]]
     newest_record_age: timedelta
-
-    @property
-    def record_count(self) -> int:
-        return len(self.temperature_c)
-
-    @property
-    def columns(self) -> Mapping[str, tuple[float, ...]]:
-        return {"temperature_c": self.temperature_c, "humidity_percent": self.humidity_percent}
 
 
 @dataclass
@@ -248,18 +262,28 @@ class V27DownloadParser:
             self.sensor_index += 1
 
 
+# The documented download ends with '..'. The rest of this ASCII trailer is undocumented: it was observed in v42 downloads,
+#   and the field names are inferred.
+# Match the whole trailer, because a v43 pressure reading can contain the bytes ',,' or '..'.
+MODERN_TRAILER = re.compile(
+    rb",,(?P<record_count>\d+)\|(?P<uptime_ms>\d+)\|(?P<newest_record_uptime_ms>\d+)\|[\d|]*\.\.\Z"
+)
+
+
 @dataclass
-class V42DownloadParser:
+class ModernDownloadParser:
+    sensors: tuple[ModernSensor, ...]
     received: bytearray = field(default_factory=bytearray)
 
     @property
     def done(self) -> bool:
-        return self.received.endswith(V42_TERMINATOR) and V42_TRAILER_SEPARATOR in self.received
+        return self._find_trailer() is not None
 
     @property
     def value_count(self) -> int:
-        records_data, _, _ = self.received.partition(V42_TRAILER_SEPARATOR)
-        return len(records_data) // 2
+        trailer = self._find_trailer()
+        records_length = len(self.received) if trailer is None else trailer.start()
+        return records_length // _modern_struct(sensors=self.sensors).size * len(self.sensors)
 
     def feed(self, data: bytes) -> None:
         assert self.done is False, data.hex()
@@ -269,29 +293,36 @@ class V42DownloadParser:
             return
         self.received += data
 
-    def result(self) -> V42Download:
-        assert self.done is True
-        # BlueMaestro documents the records as temperature:i16le/100, humidity:i16le/100, and '..' as the terminator:
-        # https://bluemaestro.com/developer
-        # The newest-first record order and this ASCII trailer are undocumented. Both were observed in v42 downloads,
-        #   and the trailer field names are inferred:
-        #   ,,record_count|uptime_ms|newest_record_uptime_ms|0|0|..
-        records_data, _, trailer = bytes(self.received).partition(V42_TRAILER_SEPARATOR)
-        record_count, uptime_ms, newest_record_uptime_ms = (int(value) for value in trailer.split(b"|")[:3])
-        assert len(records_data) == record_count * 4, (len(records_data), trailer)
-        assert uptime_ms >= newest_record_uptime_ms, trailer
+    def result(self) -> ModernDownload:
+        trailer = self._find_trailer()
+        assert trailer is not None
+        record_count = int(trailer["record_count"])
+        newest_record_age_ms = int(trailer["uptime_ms"]) - int(trailer["newest_record_uptime_ms"])
+        record_struct = _modern_struct(sensors=self.sensors)
+        records_data = bytes(self.received[: trailer.start()])
+        assert len(records_data) == record_count * record_struct.size, (len(records_data), trailer[0])
+        assert newest_record_age_ms >= 0, trailer[0]
 
-        oldest_first = list(struct.iter_unpack("<hh", records_data))[::-1]
-        return V42Download(
-            temperature_c=tuple(temperature / 100 for temperature, _ in oldest_first),
-            humidity_percent=tuple(humidity / 100 for _, humidity in oldest_first),
-            newest_record_age=timedelta(milliseconds=uptime_ms - newest_record_uptime_ms),
+        # The newest-first record order is undocumented and was observed in v42 downloads.
+        oldest_first = list(record_struct.iter_unpack(records_data))[::-1]
+        return ModernDownload(
+            record_count=record_count,
+            columns={
+                sensor.column: tuple(record[index] / 100 for record in oldest_first)
+                for index, sensor in enumerate(self.sensors)
+            },
+            newest_record_age=timedelta(milliseconds=newest_record_age_ms),
         )
 
+    def _find_trailer(self) -> re.Match[bytes] | None:
+        if self.received.endswith(b"..") is False:
+            return None
+        return MODERN_TRAILER.search(self.received)
 
-type Advertisement = V27Advertisement | V42Advertisement
-type Download = V27Download | V42Download
-type DownloadParser = V27DownloadParser | V42DownloadParser
+
+type Advertisement = V27Advertisement | ModernAdvertisement
+type Download = V27Download | ModernDownload
+type DownloadParser = V27DownloadParser | ModernDownloadParser
 
 
 @dataclass(frozen=True)
@@ -315,13 +346,16 @@ DEVICE_MODELS = {
             download_command=b"*logall",
             create_parser=V27DownloadParser,
         ),
-        # BlueMaestro documents the v42 logall command without the asterisk: https://bluemaestro.com/developer
-        DeviceModel(
-            version=V42_VERSION,
-            advertisement_length=V42_ADVERTISEMENT_LENGTH,
-            parse_advertisement=V42Advertisement.from_manufacturer_data,
-            download_command=b"logall",
-            create_parser=V42DownloadParser,
+        # BlueMaestro documents the modern logall command without the asterisk: https://bluemaestro.com/developer
+        *(
+            DeviceModel(
+                version=version,
+                advertisement_length=_modern_advertisement_struct(version).size,
+                parse_advertisement=ModernAdvertisement.from_manufacturer_data,
+                download_command=b"logall",
+                create_parser=partial(ModernDownloadParser, sensors=sensors),
+            )
+            for version, sensors in MODERN_SENSORS.items()
         ),
     )
 }
